@@ -6,7 +6,10 @@ require 'options'
 require 'keymaps'
 require 'lazy-bootstrap'
 require 'lazy-plugins'
-require 'selected-theme'
+-- Per-machine theme (gitignored, written by the theme picker); fall back on a fresh clone.
+if not pcall(require, 'selected-theme') then
+  pcall(vim.cmd.colorscheme, 'OceanicNext')
+end
 require('cpp-tools').setup()
 
 

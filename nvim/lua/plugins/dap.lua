@@ -9,6 +9,10 @@ return {
       "theHamsta/nvim-dap-virtual-text",
       "mfussenegger/nvim-dap-python",
     },
+    -- Runs at startup so breakpoints come back as soon as a file opens.
+    init = function()
+      require("dap-persist").setup()
+    end,
     keys = {
       -- Standard IDE function keys (same as VS Code / IntelliJ)
       { "<F5>", function() require("dap").continue() end, desc = "Continue / Start" },
@@ -62,7 +66,59 @@ return {
             size = 10,
           },
         },
+        -- Cut long types (after the shortening below) to keep each line readable.
+        render = { max_type_length = 40 },
       })
+
+      -- ============================================
+      -- Readable C++ in the debugger
+      -- ============================================
+      -- Turn the expanded libstdc++ names into what you'd actually write:
+      --   std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >
+      --     -> std::string
+      --   std::vector<int, std::allocator<int> > -> std::vector<int>
+      local default_template_args = { "allocator", "char_traits", "less", "hash", "equal_to", "default_delete" }
+      local function shorten_cpp(s)
+        if type(s) ~= "string" or not s:find("std::", 1, true) then
+          return s
+        end
+        s = s:gsub("std::__cxx11::", "std::"):gsub("std::__1::", "std::")
+        for _, name in ipairs(default_template_args) do
+          s = s:gsub(",%s*std::" .. name .. "%b<>", "")
+        end
+        s = s:gsub("%s+>", ">")
+        s = s:gsub("std::basic_string<char>", "std::string")
+          :gsub("std::basic_string_view<char>", "std::string_view")
+        return s
+      end
+
+      local cpp_adapters = { codelldb = true, lldb = true, gdb = true, cppdbg = true }
+      local function is_cpp(session)
+        return session and session.config and cpp_adapters[session.config.type]
+      end
+
+      -- "before" listeners run before nvim-dap and dap-ui read the response,
+      -- so editing it here changes what every panel shows.
+      dap.listeners.before.scopes["cpp_pretty"] = function(session, _, resp)
+        if not is_cpp(session) or not resp or not resp.scopes then return end
+        -- The Static scope is full of standard-library template constants.
+        resp.scopes = vim.tbl_filter(function(s) return s.name ~= "Static" end, resp.scopes)
+      end
+      dap.listeners.before.variables["cpp_pretty"] = function(session, _, resp)
+        if not is_cpp(session) or not resp then return end
+        for _, v in ipairs(resp.variables or {}) do
+          v.type = shorten_cpp(v.type)
+        end
+      end
+      dap.listeners.before.evaluate["cpp_pretty"] = function(session, _, resp)
+        if is_cpp(session) and resp then resp.type = shorten_cpp(resp.type) end
+      end
+      dap.listeners.before.stackTrace["cpp_pretty"] = function(session, _, resp)
+        if not is_cpp(session) or not resp then return end
+        for _, f in ipairs(resp.stackFrames or {}) do
+          f.name = shorten_cpp(f.name)
+        end
+      end
 
       require("nvim-dap-virtual-text").setup({
         commented = true,
@@ -86,100 +142,8 @@ return {
       vim.fn.sign_define("DapStopped", { text = "▶", texthl = "DapStopped", linehl = "DapStoppedLine", numhl = "" })
       vim.fn.sign_define("DapLogPoint", { text = "◆", texthl = "DapLogPoint", linehl = "", numhl = "" })
 
-      -- ============================================
-      -- Persistent breakpoints (survive Neovim restarts)
-      -- ============================================
-      local breakpoints = require("dap.breakpoints")
-      local bp_file = vim.fn.stdpath("data") .. "/dap_breakpoints.json"
-
-      --- Save all breakpoints to disk
-      local function save_breakpoints()
-        local bps = breakpoints.get()
-        local data = {}
-        for bufnr, buf_bps in pairs(bps) do
-          local uri = vim.uri_from_bufnr(bufnr)
-          if uri and #buf_bps > 0 then
-            data[uri] = {}
-            for _, bp in ipairs(buf_bps) do
-              table.insert(data[uri], {
-                line = bp.line,
-                condition = bp.condition,
-                log_message = bp.logMessage,
-                hit_condition = bp.hitCondition,
-              })
-            end
-          end
-        end
-        local json = vim.fn.json_encode(data)
-        local f = io.open(bp_file, "w")
-        if f then
-          f:write(json)
-          f:close()
-        end
-      end
-
-      --- Restore breakpoints for a buffer
-      local function restore_breakpoints_for_buf(bufnr)
-        local f = io.open(bp_file, "r")
-        if not f then return end
-        local content = f:read("*a")
-        f:close()
-        if content == "" then return end
-
-        local ok_json, data = pcall(vim.fn.json_decode, content)
-        if not ok_json or not data then return end
-
-        local uri = vim.uri_from_bufnr(bufnr)
-        if not data[uri] then return end
-
-        for _, bp in ipairs(data[uri]) do
-          local line_count = vim.api.nvim_buf_line_count(bufnr)
-          if bp.line and bp.line <= line_count then
-            dap.set_breakpoint(bp.condition, bp.hit_condition, bp.log_message)
-            -- set_breakpoint uses current cursor, so we need to use the lower-level API
-            breakpoints.set({
-              condition = bp.condition,
-              logMessage = bp.log_message,
-              hitCondition = bp.hit_condition,
-            }, bufnr, bp.line)
-          end
-        end
-      end
-
-      -- Auto-save breakpoints whenever they change
-      local bp_augroup = vim.api.nvim_create_augroup("DapPersistBreakpoints", { clear = true })
-
-      -- Save on breakpoint toggle (hook into DAP)
-      local orig_toggle = dap.toggle_breakpoint
-      dap.toggle_breakpoint = function(...)
-        orig_toggle(...)
-        vim.defer_fn(save_breakpoints, 100)
-      end
-
-      local orig_set_bp = dap.set_breakpoint
-      dap.set_breakpoint = function(...)
-        orig_set_bp(...)
-        vim.defer_fn(save_breakpoints, 100)
-      end
-
-      -- Restore breakpoints when opening a buffer
-      vim.api.nvim_create_autocmd("BufReadPost", {
-        group = bp_augroup,
-        callback = function(args)
-          -- Defer to ensure buffer is fully loaded
-          vim.defer_fn(function()
-            if vim.api.nvim_buf_is_valid(args.buf) then
-              restore_breakpoints_for_buf(args.buf)
-            end
-          end, 200)
-        end,
-      })
-
-      -- Save breakpoints on exit
-      vim.api.nvim_create_autocmd("VimLeavePre", {
-        group = bp_augroup,
-        callback = save_breakpoints,
-      })
+      -- Save breakpoints whenever they change (restore is set up in `init`).
+      require("dap-persist").track_changes()
 
       -- Python debugger (uses debugpy)
       -- Strategy: Use Mason's debugpy for the adapter (guaranteed to have debugpy),

@@ -248,22 +248,28 @@ keybinds {
         bind "Alt -" { Resize "Decrease"; }
         bind "Alt [" { PreviousSwapLayout; }
         bind "Alt ]" { NextSwapLayout; }
-        bind "Alt p" { TogglePaneInGroup; }
-        bind "Alt Shift p" { ToggleGroupMarking; }
     }
     shared_except "normal" "locked" {
         bind "Enter" "Esc" { SwitchToMode "Normal"; }
     }
     shared_except "pane" "locked" {
+        // Default mode key; freed for Neovim/shell (use the Alt equivalent).
+        unbind "Ctrl p"
     }
     shared_except "resize" "locked" {
+        // Default mode key; freed for Neovim/shell (use the Alt equivalent).
+        unbind "Ctrl n"
     }
     shared_except "scroll" "locked" {
         bind "Ctrl s" { SwitchToMode "Scroll"; }
     }
     shared_except "session" "locked" {
+        // Default mode key; freed for Neovim/shell (use the Alt equivalent).
+        unbind "Ctrl o"
     }
     shared_except "tab" "locked" {
+        // Default mode key; freed for Neovim/shell (use the Alt equivalent).
+        unbind "Ctrl t"
     }
     shared_except "move" "locked" {
     }

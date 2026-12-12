@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Open the Zellij dashboard (layouts/dashboard.kdl).
+#   Outside Zellij: attach to the "dash" session, or start it.
+#   Inside Zellij:  open the dashboard as new tabs in the current session.
+#   dash -w:        open it in its own WezTerm window and process, so its
+#                   constant redraws don't slow down your other windows.
+set -euo pipefail
+
+session=dash
+
+if [[ ${1:-} == -w || ${1:-} == --window ]]; then
+  # Drop Zellij's variables so the new window attaches instead of adding tabs.
+  setsid -f env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_PANE_ID \
+    wezterm start --always-new-process --class dash -- "$0" >/dev/null 2>&1
+  exit 0
+fi
+
+if [[ -n ${ZELLIJ:-} ]]; then
+  exec zellij action new-tab --layout dashboard
+fi
+
+# A session closed with Ctrl+q stays listed as EXITED. Attaching would
+# resurrect it with every command pane waiting for Enter, so start fresh.
+state=$(zellij list-sessions --no-formatting 2>/dev/null | grep "^$session " || true)
+if [[ $state == *EXITED* ]]; then
+  zellij delete-session "$session" >/dev/null 2>&1 || true
+elif [[ -n $state ]]; then
+  exec zellij attach "$session"
+fi
+
+exec zellij --session "$session" --new-session-with-layout dashboard

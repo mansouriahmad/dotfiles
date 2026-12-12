@@ -22,4 +22,3 @@ require('cpp-tools').setup()
 
 -- Windows: PowerShell 7 is set as 'shell' in options.lua; OS differences live
 -- in lua/platform.lua. windows/install.ps1 installs what the plugins need.
-vim.o.background = "dark"

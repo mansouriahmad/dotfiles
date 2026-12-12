@@ -1,4 +1,13 @@
 return {
+  -- Extra popular coding themes (lazy-loaded; lazy.nvim loads them on :colorscheme)
+  { 'navarasu/onedark.nvim', lazy = true },      -- onedark
+  { 'EdenEast/nightfox.nvim', lazy = true },     -- nightfox, carbonfox, duskfox, nordfox, terafox, dayfox, dawnfox
+  { 'Mofiqul/dracula.nvim', lazy = true },       -- dracula, dracula-soft
+  { 'gbprod/nord.nvim', lazy = true },           -- nord
+  { 'sainnhe/gruvbox-material', lazy = true },   -- gruvbox-material
+  { 'sainnhe/sonokai', lazy = true },            -- sonokai (Monokai Pro style)
+  { 'Mofiqul/vscode.nvim', lazy = true },        -- vscode
+  { 'craftzdog/solarized-osaka.nvim', lazy = true }, -- solarized-osaka
   {
     'lunarvim/lunar.nvim'
   },

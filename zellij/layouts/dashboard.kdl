@@ -1,0 +1,48 @@
+// Dashboard layout. Open it with `dash` (zellij/bin/dash).
+//
+//  ┌──────────────────── markets ─────────────────────┐
+//  │ pulse: futures, VIX,      │ portfolio            │
+//  │ rates, sectors, earnings, │ FBGRX estimate       │
+//  │ Fed dates                 │ watchlist            │
+//  ├───────────────────────────┤ Ichimoku             │
+//  │ max pain, next 3 expiries │                      │
+//  ├───────────────────────────┤                      │
+//  │ news for your symbols     │                      │
+//  └───────────────────────────┴──────────────────────┘
+//  Tab 2 "dotfiles": lazygit beside a shell, both in /data/Dotfiles.
+layout {
+    default_tab_template {
+        pane size=1 borderless=true {
+            plugin location="zellij:tab-bar"
+        }
+        children
+        pane size=2 borderless=true {
+            plugin location="zellij:status-bar"
+        }
+    }
+
+    tab name="markets" focus=true {
+        pane split_direction="vertical" {
+            pane split_direction="horizontal" size="52%" {
+                pane name="market pulse" command="market" size="45%" {
+                    args "pulse"
+                }
+                // One row per symbol plus a header, inside the pane border.
+                pane name="max pain" command="market" size=13 {
+                    args "pain"
+                }
+                pane name="news" command="market" {
+                    args "news"
+                }
+            }
+            pane name="portfolio & watchlist" command="fbgrx-live"
+        }
+    }
+
+    tab name="dotfiles" cwd="/data/Dotfiles" {
+        pane split_direction="vertical" {
+            pane name="git" command="lazygit" size="55%"
+            pane name="shell" focus=true
+        }
+    }
+}

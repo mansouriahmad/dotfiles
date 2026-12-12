@@ -1,0 +1,228 @@
+{
+  "name": "nvim-themes",
+  "displayName": "Nvim Themes",
+  "description": "Colorschemes from the Dotfiles nvim config, generated from their nvim highlight groups.",
+  "version": "0.2.0",
+  "publisher": "mansouriahmad",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Themes"
+  ],
+  "contributes": {
+    "themes": [
+      {
+        "label": "VoiceKit",
+        "uiTheme": "vs-dark",
+        "path": "./themes/voicekit.json"
+      },
+      {
+        "label": "VoiceKit Light",
+        "uiTheme": "vs",
+        "path": "./themes/voicekit-light.json"
+      },
+      {
+        "label": "Nightfox (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/nightfox.json"
+      },
+      {
+        "label": "Carbonfox (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/carbonfox.json"
+      },
+      {
+        "label": "Duskfox (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/duskfox.json"
+      },
+      {
+        "label": "Nordfox (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/nordfox.json"
+      },
+      {
+        "label": "Terafox (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/terafox.json"
+      },
+      {
+        "label": "Dayfox (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/dayfox.json"
+      },
+      {
+        "label": "Dawnfox (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/dawnfox.json"
+      },
+      {
+        "label": "Tokyonight Night (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/tokyonight-night.json"
+      },
+      {
+        "label": "Tokyonight Storm (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/tokyonight-storm.json"
+      },
+      {
+        "label": "Tokyonight Moon (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/tokyonight-moon.json"
+      },
+      {
+        "label": "Tokyonight Day (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/tokyonight-day.json"
+      },
+      {
+        "label": "Catppuccin Mocha (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/catppuccin-mocha.json"
+      },
+      {
+        "label": "Catppuccin Macchiato (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/catppuccin-macchiato.json"
+      },
+      {
+        "label": "Catppuccin Frappe (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/catppuccin-frappe.json"
+      },
+      {
+        "label": "Catppuccin Latte (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/catppuccin-latte.json"
+      },
+      {
+        "label": "Rose Pine (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/rose-pine.json"
+      },
+      {
+        "label": "Rose Pine Moon (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/rose-pine-moon.json"
+      },
+      {
+        "label": "Rose Pine Dawn (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/rose-pine-dawn.json"
+      },
+      {
+        "label": "Kanagawa Wave (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/kanagawa-wave.json"
+      },
+      {
+        "label": "Kanagawa Dragon (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/kanagawa-dragon.json"
+      },
+      {
+        "label": "Kanagawa Lotus (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/kanagawa-lotus.json"
+      },
+      {
+        "label": "Everforest Dark (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/everforest-dark.json"
+      },
+      {
+        "label": "Everforest Light (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/everforest-light.json"
+      },
+      {
+        "label": "Gruvbox Dark (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/gruvbox-dark.json"
+      },
+      {
+        "label": "Gruvbox Light (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/gruvbox-light.json"
+      },
+      {
+        "label": "Gruvbox Material (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/gruvbox-material.json"
+      },
+      {
+        "label": "GitHub Dark (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/github-dark.json"
+      },
+      {
+        "label": "GitHub Dark Default (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/github-dark-default.json"
+      },
+      {
+        "label": "GitHub Dark Dimmed (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/github-dark-dimmed.json"
+      },
+      {
+        "label": "GitHub Light (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/github-light.json"
+      },
+      {
+        "label": "GitHub Light Default (nvim)",
+        "uiTheme": "vs",
+        "path": "./themes/github-light-default.json"
+      },
+      {
+        "label": "One Dark (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/one-dark.json"
+      },
+      {
+        "label": "Dracula (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/dracula.json"
+      },
+      {
+        "label": "Nord (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/nord.json"
+      },
+      {
+        "label": "Sonokai (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/sonokai.json"
+      },
+      {
+        "label": "Solarized Osaka (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/solarized-osaka.json"
+      },
+      {
+        "label": "Tokyo Dark (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/tokyo-dark.json"
+      },
+      {
+        "label": "Lunar (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/lunar.json"
+      },
+      {
+        "label": "Zephyr (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/zephyr.json"
+      },
+      {
+        "label": "Oceanic Next (nvim)",
+        "uiTheme": "vs-dark",
+        "path": "./themes/oceanic-next.json"
+      }
+    ]
+  }
+}

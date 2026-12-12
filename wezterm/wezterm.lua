@@ -19,12 +19,30 @@ local config = {
   enable_tab_bar = false, -- zellij handles tabs
 }
 
+-- True when a physical monitor is plugged into any GPU.
+local function monitor_connected()
+  for _, path in ipairs(wezterm.glob("/sys/class/drm/card*-*/status")) do
+    local f = io.open(path)
+    if f then
+      local status = f:read("*l")
+      f:close()
+      if status == "connected" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 if wezterm.target_triple:find("linux") then
   -- Headless GNOME/RDP session: Wayland explicit-sync path crashes
-  -- (no dmabuf in software rendering). Force XWayland + software renderer.
-  -- Linux only: on macOS the GPU front end works and is much faster.
+  -- (no dmabuf in software rendering), so always use XWayland.
   config.enable_wayland = false
-  config.front_end = "Software"
+  -- GPU rendering on a local desktop: the software renderer redraws large
+  -- windows on the CPU and makes input lag. Headless sessions (no monitor)
+  -- keep the software renderer. WEZTERM_FRONT_END overrides either choice.
+  config.front_end = os.getenv("WEZTERM_FRONT_END")
+    or (monitor_connected() and "OpenGL" or "Software")
 elseif wezterm.target_triple:find("windows") then
   -- No zellij on Windows, so WezTerm itself does tabs and panes, with the
   -- zellij bindings kept where they map: Ctrl-hjkl moves between nvim splits

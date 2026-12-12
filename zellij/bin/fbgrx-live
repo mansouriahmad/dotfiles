@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Portfolio value, a live FBGRX estimate, and a watchlist with volume,
+Money Flow Index (MFI), divergence and Ichimoku signals.
+
+    fbgrx-live [refresh-seconds]   run the panel (default: refresh every 60 s)
+    fbgrx-live edit                edit your holdings in $EDITOR
+    fbgrx-live edit watchlist      edit your watchlist in $EDITOR
+
+Both files live in ~/.config/portfolio/, outside the dotfiles repo, so they
+never get committed. The panel re-reads them on every refresh.
+
+Mutual funds (FBGRX, FXAIX, ...) only get a real price (NAV) once a day,
+after the close. For the ones in PROXIES the panel estimates today's value
+from an ETF that holds nearly the same stocks and trades live:
+
+    estimate = last NAV x (ETF now / ETF close on that NAV's date)
+
+Funds have no trading volume, so watchlist stats for a fund use that ETF.
+Prices come from Yahoo Finance's public chart endpoint, a few minutes delayed.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+FUND = "FBGRX"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "portfolio"
+HOLDINGS, WATCHLIST = CONFIG / "holdings", CONFIG / "watchlist"
+DEFAULT_WATCH = ["SOXX", "NVDA", "AAPL", "GOOGL", "AMZN", "MSFT"]
+
+# Mutual fund -> ETF that tracks it closely enough to estimate today's move.
+PROXIES = {
+    "FBGRX": "FBCG",   # Fidelity Blue Chip Growth -> its own ETF version
+    "FXAIX": "VOO",    # Fidelity 500 Index -> S&P 500
+    "FSMAX": "VXF",    # Fidelity Extended Market Index -> US extended market
+    "FSGGX": "VXUS",   # Fidelity Global ex US Index -> total international
+    "FXNAX": "AGG",    # Fidelity US Bond Index -> US aggregate bonds
+}
+CASH = {"CASH", "SPAXX"}  # always $1.00 per unit
+
+MFI_PERIOD = 14
+DIV_WINDOW = 10   # divergence: compare the last 10 bars with the 10 before
+# Each range gives enough bars for MFI + divergence (34) and, for daily,
+# Ichimoku (52-bar span shifted 26 bars = 78).
+TIMEFRAMES = (("D", "1d", "6mo"), ("W", "1wk", "2y"), ("M", "1mo", "5y"))
+
+URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval={}&range={}"
+SPARK = "▁▂▃▄▅▆▇█"
+GREEN, RED, YELLOW, DIM, BOLD, CYAN, RESET = (
+    "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[1m", "\033[36m", "\033[0m")
+
+HOLDINGS_TEMPLATE = """\
+# Your holdings, one per line:   SYMBOL   SHARES   [PROXY-ETF]
+#
+# Stocks and ETFs use their live price. Mutual funds use their last NAV,
+# or a live estimate when the panel knows a matching ETF (FBGRX, FXAIX,
+# FSMAX, FSGGX, FXNAX). Add a third column to pick the ETF yourself.
+# CASH and SPAXX count as $1.00 per unit. Lines starting with # are ignored.
+#
+# Examples (remove the # to use them):
+# FBGRX   125.432
+# FXAIX    40
+# CASH   1500
+"""
+
+WATCHLIST_TEMPLATE = """\
+# Your watchlist: one symbol per line (stocks, ETFs or mutual funds).
+# Mutual funds use their matching ETF for volume, MFI and Ichimoku.
+# Lines starting with # are ignored.
+""" + "\n".join(DEFAULT_WATCH) + "\n"
+
+
+# ---------------------------------------------------------------- data ----
+
+class Prices:
+    """Fetches each Yahoo chart once per refresh."""
+
+    def __init__(self):
+        self.cache = {}
+
+    def _get(self, symbol, interval, rng):
+        key = (symbol, interval, rng)
+        if key not in self.cache:
+            req = urllib.request.Request(URL.format(symbol, interval, rng),
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                res = json.load(r)["chart"]["result"][0]
+            res["tz"] = timezone(timedelta(seconds=res["meta"].get("gmtoffset", 0)))
+            self.cache[key] = res
+        return self.cache[key]
+
+    def chart(self, symbol, interval="1d", rng="10d"):
+        """(meta, [(date, close)], tz)"""
+        res = self._get(symbol, interval, rng)
+        closes = res["indicators"]["quote"][0].get("close") or []
+        bars = [(datetime.fromtimestamp(t, res["tz"]).date(), c)
+                for t, c in zip(res.get("timestamp") or [], closes) if c is not None]
+        return res["meta"], bars, res["tz"]
+
+    def ohlcv(self, symbol, interval="1d", rng="6mo"):
+        """(meta, [(date, high, low, close, volume)], tz)"""
+        res = self._get(symbol, interval, rng)
+        q = res["indicators"]["quote"][0]
+        rows = zip(res.get("timestamp") or [], q.get("high") or [], q.get("low") or [],
+                   q.get("close") or [], q.get("volume") or [])
+        bars = [(datetime.fromtimestamp(t, res["tz"]).date(), h, l, c, v)
+                for t, h, l, c, v in rows if None not in (h, l, c, v)]
+        return res["meta"], bars, res["tz"]
+
+    def quote(self, symbol, proxy=None):
+        """(price now, price at last close, note). note is "est" for a proxy
+        estimate, "nav" for a fund's last NAV, or "" for a live price."""
+        if symbol in CASH:
+            return 1.0, 1.0, ""
+        meta, bars, tz = self.chart(symbol)
+        today = datetime.now(tz).date()
+
+        if meta.get("instrumentType") != "MUTUALFUND":
+            price = meta["regularMarketPrice"]
+            if bars and bars[-1][0] == today:
+                prev = bars[-2][1] if len(bars) > 1 else price
+            else:
+                prev = bars[-1][1] if bars else price
+            return price, prev, ""
+
+        nav_date, nav = bars[-1]
+        prev_nav = bars[-2][1] if len(bars) > 1 else nav
+        if nav_date == today:            # today's NAV is already out
+            return nav, prev_nav, ""
+
+        proxy = proxy or PROXIES.get(symbol)
+        if proxy:
+            pmeta, pbars, _ = self.chart(proxy)
+            base = dict(pbars).get(nav_date)
+            if base and pbars[-1][0] > nav_date:
+                return nav * pmeta["regularMarketPrice"] / base, nav, "est"
+        return nav, nav, "nav"
+
+
+def read_list(path, default=None):
+    """Non-comment lines of a config file, split into words."""
+    if not path.exists():
+        return default
+    out = []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.append((n, line.split()))
+    return out
+
+
+def read_holdings():
+    """[(symbol, shares, proxy or None)] and the numbers of unreadable lines."""
+    rows, bad = [], []
+    for n, parts in read_list(HOLDINGS, []):
+        try:
+            rows.append((parts[0].upper(), float(parts[1].replace(",", "")),
+                         parts[2].upper() if len(parts) > 2 else None))
+        except (IndexError, ValueError):
+            bad.append(n)
+    return rows, bad
+
+
+def read_watchlist():
+    lines = read_list(WATCHLIST)
+    if lines is None:
+        return DEFAULT_WATCH
+    return [parts[0].upper() for _, parts in lines]
+
+
+# ---------------------------------------------------------- indicators ----
+
+def mfi_series(bars):
+    """14-bar Money Flow Index for each bar (None until there is enough data)."""
+    tp = [(h + l + c) / 3 for _, h, l, c, _ in bars]
+    flow = [t * b[4] for t, b in zip(tp, bars)]
+    out = [None] * len(bars)
+    for i in range(MFI_PERIOD, len(bars)):
+        window = range(i - MFI_PERIOD + 1, i + 1)
+        pos = sum(flow[j] for j in window if tp[j] > tp[j - 1])
+        neg = sum(flow[j] for j in window if tp[j] < tp[j - 1])
+        out[i] = 100.0 if neg == 0 else 100 - 100 / (1 + pos / neg)
+    return out
+
+
+def divergence(bars, mfi):
+    """Bearish: price makes a higher high in the last DIV_WINDOW bars than in
+    the DIV_WINDOW before, but MFI makes a lower high. Bullish: price makes a
+    lower low but MFI a higher low. Returns "bearish", "bullish" or ""."""
+    n = DIV_WINDOW
+    if len(bars) < 2 * n or mfi[-2 * n] is None:
+        return ""
+    closes = [b[3] for b in bars]
+    prior, recent = range(len(bars) - 2 * n, len(bars) - n), range(len(bars) - n, len(bars))
+    hi_p, hi_r = max(prior, key=closes.__getitem__), max(recent, key=closes.__getitem__)
+    lo_p, lo_r = min(prior, key=closes.__getitem__), min(recent, key=closes.__getitem__)
+    if closes[hi_r] > closes[hi_p] and mfi[hi_r] < mfi[hi_p]:
+        return "bearish"
+    if closes[lo_r] < closes[lo_p] and mfi[lo_r] > mfi[lo_p]:
+        return "bullish"
+    return ""
+
+
+def ichimoku(bars):
+    """Ichimoku read-out for any bar size (standard 9/26/52 settings), or None.
+
+    cloud  price vs today's cloud: "above", "below" or "inside"
+    tk     +1 if Tenkan (9) is above Kijun (26), -1 if below
+    cross  bars since Tenkan and Kijun last crossed (None if > 26)
+    ahead  +1 if the cloud 26 bars ahead is green (Span A > Span B), else -1
+    lag    +1 if Chikou (today's close) is above the close 26 bars ago
+    score  sum of the four signals, -4 (all bearish) .. +4 (all bullish)
+    """
+    if len(bars) < 78:
+        return None
+    hi, lo, cl = [b[1] for b in bars], [b[2] for b in bars], [b[3] for b in bars]
+
+    def mid(i, n):
+        return (max(hi[i - n + 1:i + 1]) + min(lo[i - n + 1:i + 1])) / 2
+
+    i = len(bars) - 1
+    tenkan, kijun = mid(i, 9), mid(i, 26)
+    # Today's cloud was projected 26 bars ago.
+    span_a, span_b = (mid(i - 26, 9) + mid(i - 26, 26)) / 2, mid(i - 26, 52)
+    top, bottom = max(span_a, span_b), min(span_a, span_b)
+    cloud = "above" if cl[i] > top else "below" if cl[i] < bottom else "inside"
+
+    tk = 1 if tenkan > kijun else -1
+    cross = None
+    for back in range(1, 27):
+        j = i - back
+        if (mid(j, 9) > mid(j, 26)) != (tk > 0):
+            cross = back - 1
+            break
+
+    ahead = 1 if (tenkan + kijun) / 2 > mid(i, 52) else -1
+    lag = 1 if cl[i] > cl[i - 26] else -1
+    score = {"above": 1, "below": -1, "inside": 0}[cloud] + tk + ahead + lag
+    return {"cloud": cloud, "tk": tk, "cross": cross, "ahead": ahead, "lag": lag, "score": score}
+
+
+def stats_for(prices, symbol):
+    """Volume, MFI, divergence and Ichimoku for one symbol, or None when it
+    has no volume (a mutual fund without a proxy)."""
+    _, bars, tz = prices.ohlcv(symbol)
+    if not bars or not any(b[4] for b in bars):
+        return None
+    today = datetime.now(tz).date()
+    history = bars[:-1] if bars[-1][0] == today else bars
+    last30 = [b[4] for b in history[-30:]]
+    avg = sum(last30) / len(last30) if last30 else 0
+    ratio = bars[-1][4] / avg * 100 if bars[-1][0] == today and avg else None
+    mfi = mfi_series(bars)
+
+    divs = {"D": divergence(bars, mfi)}
+    ichi = {"D": ichimoku(bars), "W": None}
+    for label, interval, rng in TIMEFRAMES[1:]:
+        try:
+            _, tf_bars, _ = prices.ohlcv(symbol, interval, rng)
+            divs[label] = divergence(tf_bars, mfi_series(tf_bars))
+            if label == "W":
+                ichi["W"] = ichimoku(tf_bars)
+        except Exception:
+            divs[label] = None
+    return {"avg": avg, "ratio": ratio, "mfi": mfi[-1], "divs": divs, "ichi": ichi}
+
+
+# ------------------------------------------------------------- display ----
+
+def paint(text, colour="", width=0, right=False):
+    """Pad first, then colour, so ANSI codes don't break column alignment."""
+    text = f"{text:>{width}}" if right else f"{text:<{width}}"
+    return f"{colour}{text}{RESET}" if colour else text
+
+
+def sign_colour(x):
+    return GREEN if x >= 0 else RED
+
+
+def pct(new, old):
+    return (new / old - 1) * 100 if old else 0.0
+
+
+def money(x, sign=False):
+    return f"{'+' if sign and x >= 0 else '-' if x < 0 else ''}${abs(x):,.2f}"
+
+
+def volume(v):
+    for unit, size in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if v >= size:
+            return f"{v / size:.1f}{unit}"
+    return f"{v:.0f}"
+
+
+def spark(values, width=24):
+    if len(values) < 2:
+        return ""
+    step = max(1, len(values) // width)
+    vals = values[::step][-width:]
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1
+    return "".join(SPARK[int((v - lo) / span * (len(SPARK) - 1))] for v in vals)
+
+
+def market_state(prices):
+    meta, _, _ = prices.chart("SPY", "5m", "1d")
+    period = meta.get("currentTradingPeriod", {}).get("regular", {})
+    if period.get("start", 0) <= time.time() < period.get("end", 0):
+        return paint("● market open", GREEN)
+    return paint("○ market closed", DIM)
+
+
+def portfolio_section(prices):
+    rows, bad = read_holdings()
+    if not rows:
+        return [f"{BOLD}Portfolio{RESET}  " + paint("none yet. Run `fbgrx-live edit` to add holdings.", DIM)]
+
+    table, total, total_prev = [], 0.0, 0.0
+    for sym, shares, proxy in rows:
+        try:
+            now, prev, note = prices.quote(sym, proxy)
+        except Exception:
+            table.append("  " + paint(sym, width=6) + " " + paint("price unavailable", DIM))
+            continue
+        value, change = shares * now, shares * (now - prev)
+        total += value
+        total_prev += shares * prev
+        table.append((sym, now, now - prev, value, change, pct(now, prev), note))
+
+    day = total - total_prev
+    c = sign_colour(day)
+    lines = [f"{BOLD}Portfolio{RESET}  {BOLD}{c}{money(total)}{RESET}  "
+             f"{c}{money(day, sign=True)} ({pct(total, total_prev):+.2f}%){RESET} " + paint("today", DIM)]
+    head = (paint("", width=6) + paint("price", width=11, right=True) + paint("chg", width=9, right=True)
+            + paint("value", width=13, right=True) + paint("day", width=12, right=True)
+            + paint("%", width=8, right=True) + paint("wt", width=5, right=True))
+    lines.append("  " + paint(head, DIM))
+    for row in table:
+        if isinstance(row, str):
+            lines.append(row)
+            continue
+        sym, price, move, value, change, p, note = row
+        weight = value / total * 100 if total else 0
+        c = sign_colour(change)
+        lines.append("  " + paint(sym, width=6) + paint(f"{price:,.2f}", width=11, right=True)
+                     + paint(f"{move:+,.2f}", c, 9, right=True)
+                     + paint(money(value), width=13, right=True)
+                     + paint(money(change, sign=True), c, 12, right=True)
+                     + paint(f"{p:+.2f}%", c, 8, right=True)
+                     + paint(f"{weight:.0f}%", DIM, 5, right=True) + " " + paint(note, DIM))
+    if bad:
+        lines.append(paint(f"  Couldn't read line {', '.join(map(str, bad))} of {HOLDINGS}", RED))
+    return lines
+
+
+def fund_section(prices):
+    proxy = PROXIES[FUND]
+    _, fbars, _ = prices.chart(FUND)
+    nav_date, nav = fbars[-1]
+    now, base, note = prices.quote(FUND)
+
+    lines = [f"{BOLD}{FUND}{RESET} " + paint("Fidelity Blue Chip Growth", DIM)]
+    if note == "est":
+        move = pct(now, base)
+        c = sign_colour(move)
+        lines.append(f"  Estimate now  {BOLD}{c}${now:,.2f}{RESET}  {c}{now - base:+.2f} ({move:+.2f}%){RESET}  "
+                     + paint(f"last NAV ${nav:,.2f} on {nav_date:%b %d}", DIM))
+    else:
+        lines.append(f"  NAV  ${nav:,.2f}  " + paint(f"close of {nav_date:%a %b %d}", DIM))
+    _, intraday, _ = prices.chart(proxy, "5m", "1d")
+    line = spark([c for _, c in intraday], 40)
+    if line:
+        lines.append("  " + paint(f"today via {proxy}", DIM) + "  " + paint(line, CYAN))
+    return lines
+
+
+def ichi_cells(ic):
+    """One timeframe's Ichimoku columns (29 characters wide)."""
+    if ic is None:
+        return paint("not enough data", DIM, 29)
+    cross = f"×{ic['cross']}" if ic["cross"] is not None and ic["cross"] <= 10 else ""
+    s = ic["score"]
+    return (paint(ic["cloud"], {"above": GREEN, "below": RED, "inside": YELLOW}[ic["cloud"]], 7)
+            + paint(("▲" if ic["tk"] > 0 else "▼") + cross, sign_colour(ic["tk"]), 6)
+            + paint("green" if ic["ahead"] > 0 else "red", sign_colour(ic["ahead"]), 6)
+            + paint("▲" if ic["lag"] > 0 else "▼", sign_colour(ic["lag"]), 4)
+            + paint(f"{s:+d}", BOLD + (GREEN if s > 0 else RED if s < 0 else YELLOW), 6))
+
+
+def watch_sections(prices):
+    """The watchlist table and the Ichimoku table."""
+    symbols = read_watchlist()
+    if not symbols:
+        return [f"{BOLD}Watchlist{RESET}  " + paint("empty. Run `fbgrx-live edit watchlist` to add symbols.", DIM)], []
+
+    head = (paint("", width=8) + paint("price", width=10, right=True) + paint("today", width=8, right=True)
+            + paint("avg vol", width=9, right=True) + paint("t/avg", width=7, right=True)
+            + paint("MFI", width=5, right=True) + "   div D W M")
+    watch = [f"{BOLD}Watchlist{RESET}", "  " + paint(head, DIM)]
+    cols = paint("cloud", width=7) + paint("T/K", width=6) + paint("ahead", width=6) \
+        + paint("lag", width=4) + paint("score", width=6)
+    ichi = [f"{BOLD}Ichimoku{RESET} " + paint("9/26/52", DIM),
+            "  " + paint(paint("", width=8) + paint("daily", width=29) + "weekly", DIM),
+            "  " + paint(paint("", width=8) + cols + "   " + cols + "trend", DIM)]
+    via = []
+    marks = {"bearish": paint("▼", RED), "bullish": paint("▲", GREEN), None: paint("?", DIM)}
+
+    for sym in symbols:
+        source = sym
+        try:
+            now, prev, _ = prices.quote(sym)
+            stats = stats_for(prices, sym)
+            if stats is None and PROXIES.get(sym):   # mutual fund: use its ETF
+                source = PROXIES[sym]
+                stats = stats_for(prices, source)
+        except Exception:
+            watch.append("  " + paint(sym, width=8) + paint("unavailable", DIM))
+            continue
+        label = sym + ("*" if source != sym else "")
+        if source != sym:
+            via.append(f"{sym}→{source}")
+        chg = pct(now, prev)
+        row = "  " + paint(label, width=8) + paint(f"{now:,.2f}", width=10, right=True) \
+            + paint(f"{chg:+.2f}%", sign_colour(chg), 8, right=True)
+        if stats is None:
+            watch.append(row + paint("  no volume data (fund)", DIM))
+            continue
+
+        ratio = stats["ratio"]
+        mfi = stats["mfi"]
+        row += paint(volume(stats["avg"]), width=9, right=True)
+        row += paint(f"{ratio:.0f}%" if ratio is not None else "—",
+                     BOLD if ratio is not None and ratio >= 150 else "", 7, right=True)
+        row += paint(f"{mfi:.0f}", RED if mfi >= 80 else GREEN if mfi <= 20 else "", 5, right=True)
+        row += "       " + " ".join(marks.get(stats["divs"][t], paint("·", DIM)) for t, _, _ in TIMEFRAMES)
+        watch.append(row)
+
+        ic = stats["ichi"]
+        if ic["D"] or ic["W"]:
+            d, w = ic["D"], ic["W"]
+            both = (d["score"] if d else 0, w["score"] if w else 0)
+            trend = ("bullish", GREEN) if min(both) > 0 else ("bearish", RED) if max(both) < 0 \
+                else ("mixed", YELLOW)
+            ichi.append("  " + paint(label, width=8) + ichi_cells(d) + "   "
+                        + ichi_cells(w) + paint(trend[0], BOLD + trend[1]))
+
+    watch.append("  " + paint("div = price vs MFI, daily/weekly/monthly: ", DIM) + paint("▼", RED)
+                 + paint(" bearish ", DIM) + paint("▲", GREEN) + paint(" bullish  · none", DIM))
+    if via:
+        watch.append("  " + paint(f"* stats from its ETF: {', '.join(via)}", DIM))
+    ichi.append("  " + paint("T/K ×N = Tenkan/Kijun crossed N bars ago · ahead = future cloud · "
+                             "lag = Chikou vs 26 bars ago", DIM))
+    ichi.append("  " + paint("score -4..+4 per timeframe · trend = bullish/bearish only when "
+                             "daily and weekly agree", DIM))
+    return watch, (ichi if len(ichi) > 5 else [])
+
+
+def render():
+    prices = Prices()
+    header = [f"{market_state(prices)}   " + paint(f"updated {datetime.now():%H:%M:%S}", DIM)]
+    watch, ichi = watch_sections(prices)
+    footer = [paint("Estimates and signals are hints, not advice. Real NAVs post after 4 pm ET.", DIM)]
+
+    # Show sections in priority order while they fit the pane.
+    rows = shutil.get_terminal_size((100, 60)).lines - 1
+    out, used = list(header), len(header) + len(footer) + 1
+    for section in (portfolio_section(prices), fund_section(prices), watch, ichi):
+        if section and used + len(section) + 1 <= rows:
+            out += [""] + section
+            used += len(section) + 1
+    return "\n".join(out + [""] + footer)
+
+
+# ---------------------------------------------------------------- main ----
+
+def edit(which):
+    path, template = (WATCHLIST, WATCHLIST_TEMPLATE) if which.startswith("watch") \
+        else (HOLDINGS, HOLDINGS_TEMPLATE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(template)
+        path.chmod(0o600)
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    subprocess.call([editor, str(path)])
+
+
+def main():
+    if sys.argv[1:2] == ["edit"]:
+        return edit(sys.argv[2] if len(sys.argv) > 2 else "holdings")
+    interval = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+    last = None
+    while True:
+        try:
+            last = render()
+            frame = last
+        except Exception as e:  # keep the last good frame on network hiccups
+            frame = (last or "") + f"\n{RED}Update failed: {e}. Retrying in {interval}s.{RESET}"
+        sys.stdout.write("\033[H\033[2J" + frame + "\n")
+        sys.stdout.flush()
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

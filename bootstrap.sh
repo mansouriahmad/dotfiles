@@ -89,6 +89,10 @@ link bash/profile         "$HOME/.profile"
 link git/gitconfig        "$HOME/.gitconfig"
 link conda/condarc        "$HOME/.condarc"
 link zellij/config.kdl    "$HOME/.config/zellij/config.kdl"
+link zellij/layouts       "$HOME/.config/zellij/layouts"
+for script in "$DOTFILES"/zellij/bin/*; do   # dash, fbgrx-live, market, gpu-stat
+  link "zellij/bin/${script##*/}" "$HOME/.local/bin/${script##*/}"
+done
 link wezterm              "$HOME/.config/wezterm"
 link claude/settings.json "$HOME/.claude/settings.json"
 link btop/btop.conf       "$HOME/.config/btop/btop.conf"
@@ -116,6 +120,10 @@ if [[ ${SKIP_GNOME:-0} != 1 ]] && command -v dconf >/dev/null && command -v gnom
     echo "  skip   GNOME settings (no desktop session; run: dconf load / < $DOTFILES/gnome/desktop.dconf)"
   fi
 fi
+
+# VS Code: the nvim colorschemes as one local theme extension
+# (vscode/nvim-themes). Windows uses vscode/install.ps1 instead.
+"$DOTFILES/vscode/install.sh"
 
 # Identity is not tracked (public repo). Seed it locally.
 if [[ ! -f $HOME/.gitconfig.local ]]; then

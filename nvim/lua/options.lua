@@ -1,4 +1,4 @@
-vim.g.have_nerd_fonts = true
+vim.g.have_nerd_font = true
 -- Use the conda nvim-tools env if available, otherwise fall back to system python
 local platform = require('platform')
 -- Windows has no DATA_ROOT; Miniconda's per-user install lands in ~/miniconda3.
@@ -88,6 +88,24 @@ elseif vim.env.WAYLAND_DISPLAY and vim.fn.executable('wl-paste') == 1 then
     },
     cache_enabled = 1,
   }
+
+  -- Also send yanks out via OSC 52. A Zellij session started on the desktop
+  -- and later attached over SSH has no SSH_* vars, so the branch above never
+  -- runs; this still gets yanks to the remote client's clipboard. Locally the
+  -- terminal just receives the same text wl-copy already set.
+  local ok, osc52 = pcall(require, 'vim.ui.clipboard.osc52')
+  if ok then
+    local send = osc52.copy('+')
+    vim.api.nvim_create_autocmd('TextYankPost', {
+      group = vim.api.nvim_create_augroup('osc52_mirror', { clear = true }),
+      callback = function()
+        local reg = vim.v.event.regname
+        if reg == '' or reg == '+' then
+          send(vim.v.event.regcontents)
+        end
+      end,
+    })
+  end
 end
 vim.opt.cmdheight = 2                           -- more space in the neovim command line for displaying messages
 vim.opt.completeopt = { "menuone", "noselect" } -- mostly just for cmp
@@ -135,7 +153,7 @@ vim.opt.signcolumn =
 vim.opt.wrap = true                             -- display lines as one long line
 vim.opt.scrolloff = 8                           -- is one of my fav
 vim.opt.sidescrolloff = 8
-vim.opt.guifont = "monospace:h17"               -- the font used in graphical neovim applications
+vim.opt.guifont = "JetBrainsMono Nerd Font:h13" -- the font used in graphical neovim applications
 
 -- Load per-project .nvim.lua config safely (only if file is trusted)
 local local_config = vim.fn.getcwd() .. '/.nvim.lua'
@@ -145,3 +163,17 @@ if vim.fn.filereadable(local_config) == 1 then
     vim.notify('Error in .nvim.lua: ' .. err, vim.log.levels.WARN)
   end
 end
+
+-- Default to dark before any colorscheme loads. Themes with dark/light variants
+-- (everforest, gruvbox, catppuccin, rose-pine) choose by 'background', so without
+-- this they'd come up light after switching from a light theme. Light themes
+-- (tokyonight-day, github_light, voicekit-light...) set 'background' themselves.
+vim.o.background = 'dark'
+vim.api.nvim_create_autocmd('ColorSchemePre', {
+  callback = function()
+    if vim.o.background ~= 'dark' then
+      vim.g.colors_name = nil -- stop Neovim from reloading the old scheme on this change
+      vim.o.background = 'dark'
+    end
+  end,
+})

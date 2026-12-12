@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Market panes for the dashboard.
+
+    market pulse [seconds]   futures, rates, sectors, upcoming earnings and
+                             Fed dates (default: refresh every 60 s)
+    market news  [seconds]   latest headlines for your watchlist and holdings
+                             (default: refresh every 300 s)
+    market pain  [seconds]   max pain for the next 3 option expirations of
+                             each symbol (default: refresh every 900 s)
+
+Symbols come from the same files as fbgrx-live (~/.config/portfolio/
+watchlist and holdings). Mutual funds and cash are skipped: they have no
+news or earnings.
+
+News headlines that mention something likely to move a stock (earnings,
+guidance, downgrades, deals, the FDA, lawsuits...) get a yellow "!". New
+ones raise a desktop notification; set MARKET_NOTIFY=0 to turn that off.
+
+Max pain is the strike where options expiring that day would pay their
+holders the least in total. It's computed from open interest, which the
+exchanges publish once a day, so it barely moves during the session.
+
+Data: Yahoo Finance charts, options and RSS, and Nasdaq's earnings calendar. All
+public, no API key, quotes a few minutes delayed.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "portfolio"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "market"
+SKIP = {"CASH", "SPAXX"}
+
+CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=1d&range=5d"
+RSS = "https://feeds.finance.yahoo.com/rss/2.0/headline?s={}&region=US&lang=en-US"
+OPTIONS = "https://query2.finance.yahoo.com/v7/finance/options/{}"
+EARNINGS = "https://api.nasdaq.com/api/calendar/earnings?date={}"
+UA = {"User-Agent": "Mozilla/5.0", "Accept": "application/json, text/xml"}
+
+CONTEXT = [  # (label, Yahoo symbol, how to show it)
+    ("S&P fut", "ES=F", "pct"), ("Nasdaq fut", "NQ=F", "pct"), ("Dow fut", "YM=F", "pct"),
+    ("VIX", "^VIX", "pct"), ("10Y yield", "^TNX", "bp"), ("Dollar", "DX-Y.NYB", "pct"),
+    ("Oil", "CL=F", "pct"), ("Gold", "GC=F", "pct"), ("Bitcoin", "BTC-USD", "pct"),
+]
+SECTORS = [
+    ("Tech", "XLK"), ("Comm", "XLC"), ("Discr", "XLY"), ("Finance", "XLF"),
+    ("Health", "XLV"), ("Industry", "XLI"), ("Energy", "XLE"), ("Material", "XLB"),
+    ("Utility", "XLU"), ("RealEst", "XLRE"), ("Staples", "XLP"), ("Semis", "SOXX"),
+]
+# Fed rate decision days (the second day of each meeting). Add next year's
+# from federalreserve.gov/monetarypolicy/fomccalendars.htm when published.
+FOMC = [date(2026, m, d) for m, d in
+        ((1, 28), (3, 18), (4, 29), (6, 17), (7, 29), (9, 16), (10, 28), (12, 9))]
+EARNINGS_DAYS = 21
+
+# Extra words that mean a headline is about a symbol (regexes, any case).
+# Yahoo's per-ticker feeds include loosely related stories; only headlines
+# naming the ticker, the company or one of these are kept.
+ALIASES = {
+    "GOOGL": ["Google", "YouTube", "Gemini", "Waymo"], "GOOG": ["Google", "YouTube"],
+    "META": ["Facebook", "Instagram", "WhatsApp"], "AAPL": ["iPhone"],
+    "AMZN": ["AWS"], "MSFT": ["Azure", "OpenAI"], "NVDA": ["Nvidia"],
+    "SOXX": ["chips?", "semiconductors?", "chipmakers?"],
+    "SPY": ["S&P 500", "stocks?"], "QQQ": ["Nasdaq"],
+}
+# Company-name first words too common to identify a company on their own.
+GENERIC = {"advanced", "american", "first", "general", "united", "global",
+           "international", "national", "the", "new", "applied", "digital"}
+
+IMPORTANT = re.compile(
+    r"\b(earnings|guidance|guides?|outlook|forecast|beats?|miss(es|ed)?|downgrade[sd]?|"
+    r"upgrade[sd]?|price target|acquir\w*|acquisition|merger|buyout|takeover|deal|"
+    r"FDA|approv\w*|SEC|probe|investigation|lawsuit|sues?|recall|bankrupt\w*|"
+    r"offering|dilution|buyback|split|layoffs?|CEO|resign\w*|tariffs?|ban|export|"
+    r"plunge[sd]?|soar(s|ed)?|surge[sd]?|tumble[sd]?|sinks?|sank|jump(s|ed)?|"
+    r"slump(s|ed)?|crash(es|ed)?|rall(y|ies|ied)|halt\w*|delist\w*)\b", re.I)
+
+GREEN, RED, YELLOW, CYAN, DIM, BOLD, RESET = (
+    "\033[32m", "\033[31m", "\033[33m", "\033[36m", "\033[2m", "\033[1m", "\033[0m")
+
+
+# ---------------------------------------------------------------- data ----
+
+def fetch(url, as_json=True):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r) if as_json else r.read()
+
+
+def chart(symbol):
+    return fetch(CHART.format(urllib.request.quote(symbol)))["chart"]["result"][0]
+
+
+def quote(symbol):
+    """(price, previous session's close) or None. The last daily bar is the
+    current (or most recent) session, so the one before it is the close to
+    compare against."""
+    try:
+        res = chart(symbol)
+        price = res["meta"]["regularMarketPrice"]
+        closes = [c for c in res["indicators"]["quote"][0].get("close") or [] if c is not None]
+        return price, closes[-2] if len(closes) > 1 else price
+    except Exception:
+        return None
+
+
+def name_pattern(symbol):
+    """Regex matching headlines about this symbol: its ticker, its company
+    name's first word (NVIDIA, Apple, Tilray...) and any ALIASES. None means
+    keep every headline (an ETF with no alias)."""
+    words = [re.escape(symbol)]
+    try:
+        meta = chart(symbol)["meta"]
+        etf = meta.get("instrumentType") == "ETF"
+        first = re.sub(r"[^\w&]", "", (meta.get("shortName") or "").split(" ")[0])
+        if not etf and len(first) >= 3 and first.lower() not in GENERIC:
+            words.append(re.escape(first))
+    except Exception:
+        etf = False
+    words += ALIASES.get(symbol, [])
+    if etf and symbol not in ALIASES:
+        return None
+    return re.compile(r"\b(" + "|".join(words) + r")", re.I)
+
+
+def my_symbols():
+    """Watchlist then holdings, without duplicates, funds or cash."""
+    out = []
+    for name in ("watchlist", "holdings"):
+        path = CONFIG / name
+        if not path.exists():
+            continue
+        for line in path.read_text().splitlines():
+            line = line.split("#", 1)[0].split()
+            if not line:
+                continue
+            sym = line[0].upper()
+            is_fund = len(sym) == 5 and sym.endswith("X")
+            if sym not in SKIP and not is_fund and sym not in out:
+                out.append(sym)
+    return out
+
+
+def earnings_on(day):
+    """Nasdaq's earnings list for one day, cached on disk for 12 hours."""
+    path = CACHE / "earnings" / f"{day}.json"
+    if path.exists() and time.time() - path.stat().st_mtime < 12 * 3600:
+        return json.loads(path.read_text())
+    try:
+        rows = (fetch(EARNINGS.format(day)).get("data") or {}).get("rows") or []
+    except Exception:
+        return json.loads(path.read_text()) if path.exists() else []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows))
+    return rows
+
+
+def upcoming_earnings(symbols):
+    today = date.today()
+    days = [today + timedelta(n) for n in range(EARNINGS_DAYS) if (today + timedelta(n)).weekday() < 5]
+    with ThreadPoolExecutor(6) as pool:
+        lists = list(pool.map(earnings_on, days))
+    wanted = set(symbols)
+    found = []
+    for day, rows in zip(days, lists):
+        for r in rows:
+            if r.get("symbol") in wanted:
+                found.append((day, r))
+    return found
+
+
+def headlines(symbols, patterns):
+    """[{title, link, time, tags}] newest first, merged across symbols.
+    patterns: {symbol: regex or None}; headlines that don't match are dropped."""
+    feeds = [("MKT", "^GSPC")] + [(s, s) for s in symbols]
+
+    def one(tag_sym):
+        tag, sym = tag_sym
+        try:
+            root = ET.fromstring(fetch(RSS.format(urllib.request.quote(sym)), as_json=False))
+        except Exception:
+            return tag, []
+        items = []
+        for it in root.iter("item"):
+            try:
+                when = parsedate_to_datetime(it.findtext("pubDate")).astimezone()
+            except Exception:
+                continue
+            items.append({"title": (it.findtext("title") or "").strip(),
+                          "link": it.findtext("link") or "", "time": when})
+        return tag, items
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(one, feeds))
+
+    merged = {}
+    for tag, items in results:
+        pattern = patterns.get(tag)
+        for it in items:
+            if pattern and not pattern.search(it["title"]):
+                continue
+            key = re.sub(r"\W+", " ", it["title"].lower()).strip()
+            if not key:
+                continue
+            entry = merged.setdefault(key, {**it, "tags": []})
+            if tag not in entry["tags"]:
+                entry["tags"].append(tag)
+    return sorted(merged.values(), key=lambda e: e["time"], reverse=True)
+
+
+# Yahoo's options endpoint needs a session cookie plus a matching "crumb".
+_yahoo = {"opener": None, "crumb": None}
+_yahoo_lock = threading.Lock()
+
+
+def yahoo_session(renew=False):
+    with _yahoo_lock:
+        if renew or not _yahoo["crumb"]:
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+            opener.addheaders = [("User-Agent", UA["User-Agent"])]
+            try:
+                opener.open("https://fc.yahoo.com", timeout=10)
+            except urllib.error.HTTPError:
+                pass  # answers 404 but still sets the cookie
+            with opener.open("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=10) as r:
+                _yahoo.update(opener=opener, crumb=r.read().decode().strip())
+        return _yahoo["opener"], _yahoo["crumb"]
+
+
+def option_chain(symbol, expiry=None):
+    for renew in (False, True):
+        opener, crumb = yahoo_session(renew)
+        url = OPTIONS.format(urllib.request.quote(symbol)) + "?crumb=" + urllib.request.quote(crumb)
+        if expiry:
+            url += f"&date={expiry}"
+        try:
+            with opener.open(url, timeout=10) as r:
+                return json.load(r)["optionChain"]["result"][0]
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or renew:  # 401: crumb expired, get a new one once
+                raise
+
+
+def max_pain(calls, puts):
+    """Strike where in-the-money calls and puts are worth the least in total."""
+    call_oi = {c["strike"]: c.get("openInterest") or 0 for c in calls}
+    put_oi = {p["strike"]: p.get("openInterest") or 0 for p in puts}
+    if not any(call_oi.values()) and not any(put_oi.values()):
+        return None
+
+    def payout(price):
+        return (sum(oi * (price - k) for k, oi in call_oi.items() if price > k)
+                + sum(oi * (k - price) for k, oi in put_oi.items() if k > price))
+
+    return min(sorted(set(call_oi) | set(put_oi)), key=payout)
+
+
+def pain_rows(symbol, count=3):
+    """(price, [(expiry date, max pain strike or None)]) or None without options."""
+    first = option_chain(symbol)
+    today = datetime.now(timezone(timedelta(hours=-5))).date()  # roughly US Eastern
+    # Expirations are midnight UTC timestamps of the expiry day.
+    expiries = [t for t in first.get("expirationDates") or []
+                if datetime.fromtimestamp(t, timezone.utc).date() >= today][:count]
+    if not expiries:
+        return None
+    rows = []
+    for t in expiries:
+        chain = first if first["options"] and first["options"][0].get("expirationDate") == t \
+            else option_chain(symbol, t)
+        opts = chain["options"][0] if chain["options"] else {}
+        rows.append((datetime.fromtimestamp(t, timezone.utc).date(),
+                     max_pain(opts.get("calls", []), opts.get("puts", []))))
+    return first["quote"].get("regularMarketPrice"), rows
+
+
+# ------------------------------------------------------------- display ----
+
+def paint(text, colour="", width=0, right=False):
+    text = f"{text:>{width}}" if right else f"{text:<{width}}"
+    return f"{colour}{text}{RESET}" if colour else text
+
+
+def hyperlink(text, url):
+    """Make text clickable (OSC 8). In Zellij, Shift+click opens it in WezTerm."""
+    if not url.startswith(("http://", "https://")):
+        return text
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+
+
+def signed(x):
+    return GREEN if x >= 0 else RED
+
+
+def term():
+    return shutil.get_terminal_size((80, 40))
+
+
+def grid(cells, cell_width, width):
+    """Lay out pre-painted cells of a fixed visible width into rows."""
+    per_row = max(1, (width - 2) // cell_width)
+    return ["  " + "".join(cells[i:i + per_row]) for i in range(0, len(cells), per_row)]
+
+
+def until(day):
+    n = (day - date.today()).days
+    return "today" if n == 0 else "tomorrow" if n == 1 else f"in {n}d"
+
+
+def render_pulse():
+    cols = term().columns
+    symbols = my_symbols()
+    with ThreadPoolExecutor(8) as pool:
+        ctx = list(pool.map(quote, [s for _, s, _ in CONTEXT]))
+        sec = list(pool.map(quote, [s for _, s in SECTORS]))
+        earn = pool.submit(upcoming_earnings, symbols)
+
+        lines = [f"{BOLD}Markets{RESET}  " + paint(f"updated {datetime.now():%H:%M}", DIM)]
+        # Each cell: label 10 + value 9 + change 8 + gap 3 = 30 columns.
+        cells = []
+        for (label, _, kind), q in zip(CONTEXT, ctx):
+            if q is None:
+                cells.append(paint(label, DIM, 10) + paint("—", DIM, 20))
+                continue
+            now, prev = q
+            if kind == "bp":   # yields move in basis points; rising yields read red
+                move = (now - prev) * 100
+                value, change, colour = f"{now:.2f}%", f"{move:+.0f}bp", signed(-move)
+            else:
+                p = (now / prev - 1) * 100 if prev else 0
+                value = f"{now:,.0f}" if now >= 1000 else f"{now:,.2f}"
+                # A rising VIX means fear, so it reads red.
+                change, colour = f"{p:+.2f}%", signed(-p) if label == "VIX" else signed(p)
+            cells.append(paint(label, DIM, 10) + paint(value, width=9, right=True)
+                         + paint(change, colour, 8, right=True) + "   ")
+        lines += grid(cells, 30, cols)
+
+        lines += ["", f"{BOLD}Sectors{RESET} " + paint("today, strongest first", DIM)]
+        moves = sorted(((label, (q[0] / q[1] - 1) * 100) for (label, _), q in zip(SECTORS, sec)
+                        if q and q[1]), key=lambda x: x[1], reverse=True)
+        cells = []
+        for label, p in moves:
+            shade = (GREEN if p > 0 else RED) + (BOLD if abs(p) >= 1 else "")
+            cells.append(paint(label, width=9) + paint(f"{p:+.1f}%", shade, 6, right=True) + "   ")
+        lines += grid(cells, 18, cols) if cells else ["  " + paint("unavailable", DIM)]
+
+        lines += ["", f"{BOLD}Earnings{RESET} " + paint(f"your symbols, next {EARNINGS_DAYS} days", DIM)]
+        found = earn.result()
+        when = {"time-pre-market": "before open", "time-after-hours": "after close"}
+        for day, r in found:
+            soon = (day - date.today()).days <= 3
+            lines.append("  " + paint(r["symbol"], BOLD + (YELLOW if soon else ""), 6)
+                         + paint(f"{day:%a %b %d}", width=12)
+                         + paint(when.get(r.get("time"), "time n/a"), DIM, 13)
+                         + paint(f"EPS est {r.get('epsForecast') or '—'}", width=16)
+                         + paint(until(day), YELLOW if soon else DIM))
+        if not found:
+            lines.append("  " + paint("none scheduled", DIM))
+
+        lines += ["", f"{BOLD}Fed{RESET}"]
+        nxt = next((d for d in FOMC if d >= date.today()), None)
+        lines.append("  " + (f"Rate decision {nxt:%a %b %d}, 2 pm ET  " + paint(until(nxt), DIM)
+                             if nxt else paint("no dates known: add next year's to FOMC in "
+                                               "zellij/bin/market", DIM)))
+    return lines
+
+
+def ago(when):
+    s = (datetime.now().astimezone() - when).total_seconds()
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= size:
+            return f"{int(s // size)}{unit}"
+    return "now"
+
+
+def notify(item):
+    if os.environ.get("MARKET_NOTIFY", "1") == "0" or not shutil.which("notify-send"):
+        return
+    subprocess.Popen(["notify-send", "--app-name=market", "-u", "normal",
+                      " ".join(item["tags"]), item["title"]],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class News:
+    def __init__(self):
+        self.seen = None   # titles shown before; None until the first load
+        self.patterns = {}
+
+    def render(self):
+        size = term()
+        symbols = my_symbols()
+        missing = [s for s in symbols if s not in self.patterns]
+        with ThreadPoolExecutor(8) as pool:
+            self.patterns.update(zip(missing, pool.map(name_pattern, missing)))
+        items = headlines(symbols, self.patterns)
+        titles = {i["title"] for i in items}
+        first = self.seen is None
+        lines = [f"{BOLD}News{RESET}  " + paint(f"updated {datetime.now():%H:%M}  ", DIM)
+                 + paint("!", BOLD + YELLOW) + paint(" likely market-moving  ", DIM)
+                 + paint("●", CYAN) + paint(" new", DIM)]
+        room = size.lines - 2
+        for it in items[:room]:
+            important = bool(IMPORTANT.search(it["title"]))
+            new = not first and it["title"] not in self.seen
+            if new and important:
+                notify(it)
+            tags = ",".join(it["tags"][:3])
+            head = (paint("●" if new else " ", CYAN) + paint("!" if important else " ", BOLD + YELLOW)
+                    + paint(ago(it["time"]), DIM, 4, right=True) + " "
+                    + paint(tags, CYAN if tags != "MKT" else DIM, 11))
+            space = max(10, size.columns - 19)
+            title = it["title"] if len(it["title"]) <= space else it["title"][:space - 1] + "…"
+            title = paint(title, BOLD) if important else title
+            lines.append(head + " " + hyperlink(title, it["link"]))
+        if not items:
+            lines.append("  " + paint("no headlines (offline?)", DIM))
+        self.seen = (self.seen or set()) | titles
+        return lines
+
+
+def fmt_price(x):
+    return f"{x:,.0f}" if x >= 1000 else f"{x:,.2f}" if x < 100 else f"{x:,.1f}"
+
+
+def render_pain():
+    symbols = my_symbols()
+
+    def safe(sym):
+        try:
+            return pain_rows(sym)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(6) as pool:
+        results = list(pool.map(safe, symbols))
+    lines = [f"{BOLD}Max pain{RESET}  " + paint(f"updated {datetime.now():%H:%M}  ", DIM)
+             + paint("next 3 expirations · strike, then distance from price", DIM)]
+    for sym, res in zip(symbols, results):
+        row = "  " + paint(sym, BOLD, 6)
+        if not res:
+            lines.append(row + paint("no options data", DIM))
+            continue
+        price, cells = res
+        row += paint(fmt_price(price) if price else "—", width=9, right=True) + "  "
+        # Strikes far from the price usually mean a split the chain hasn't caught up with.
+        if price and all(s is None or not 0.5 < s / price < 2 for _, s in cells):
+            lines.append(row + paint("strikes don't match the price (recent split?)", YELLOW))
+            continue
+        for day, strike in cells:
+            row += paint(f"{day:%m/%d}", DIM, 6)
+            if strike is None or not price:
+                row += paint("—", DIM, 14)
+                continue
+            gap = (strike / price - 1) * 100
+            row += paint(fmt_price(strike), width=8, right=True) + paint(f"{gap:+.1f}%", DIM, 8, right=True) + "  "
+        lines.append(row)
+    if not symbols:
+        lines.append("  " + paint("no symbols in your watchlist or holdings", DIM))
+    return lines
+
+
+# ---------------------------------------------------------------- main ----
+
+def loop(render, interval):
+    last = None
+    while True:
+        try:
+            last = "\n".join(render())
+            frame = last
+        except Exception as e:  # keep the last good frame on network hiccups
+            frame = (last or "") + f"\n{RED}Update failed: {e}. Retrying in {interval}s.{RESET}"
+        sys.stdout.write("\033[H\033[2J" + frame)
+        sys.stdout.flush()
+        time.sleep(interval)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    secs = int(sys.argv[2]) if len(sys.argv) > 2 else None
+    if cmd == "pulse":
+        loop(render_pulse, secs or 60)
+    elif cmd == "news":
+        loop(News().render, secs or 300)
+    elif cmd == "pain":
+        loop(render_pain, secs or 900)
+    else:
+        print(__doc__.strip())
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
